@@ -1,19 +1,63 @@
 # Foundra Faucet
 
-Foundra Faucet is a Lean 4 devnet faucet for Solana. Builders can claim test SOL through a browser form or JSON API. Operators can also create a devnet SPL mint and run the faucet in token mode. Each claim has a Solana Explorer receipt and a machine-readable confirmation status.
+Foundra Faucet is a Lean 4 devnet faucet for Solana. Builders can claim test SOL from Lean, the CLI, a browser form, or the JSON API. Operators can also create a devnet SPL mint and run the faucet in token mode. Each submitted claim has a Solana Explorer link and a machine-readable confirmation status.
 
-The service, page rendering, claim policy, Solana transaction encoding, and associated token account derivation are written in Lean 4. The executable uses Lean's HTTP server, OpenSSL for Ed25519 and SHA-256, curl for HTTPS RPC, and GNU coreutils for file permissions and durable writes. The browser runs without JavaScript. SOL claims use the standard System Program transfer. Token claims use the standard SPL Token and Associated Token Account programs.
+The service, client, page rendering, claim policy, Solana transaction encoding, and associated token account derivation are written in Lean 4. The executable uses Lean's HTTP server, OpenSSL for Ed25519 and SHA-256, curl for HTTP requests, and GNU coreutils for file permissions and durable writes. The browser runs without JavaScript. SOL claims use the standard System Program transfer. Token claims use the standard SPL Token and Associated Token Account programs.
 
-## Build and start
+## Lean 4 quickstart
 
-Use Linux with Lean 4.36 via Elan, OpenSSL 3, curl, and GNU coreutils. Build the standalone executable with Lake.
+Use Linux with Elan, OpenSSL 3, curl, and GNU coreutils. The repository pins Lean 4.36.0. The quickstart uses release `v0.2.0`.
 
 ```sh
+git clone --branch v0.2.0 --depth 1 https://github.com/Foundra-Labs/foundra-faucet.git
+cd foundra-faucet
 lake build
-.lake/build/bin/foundra-faucet
 ```
 
-The page is available at `http://127.0.0.1:3000/`. With no treasury key configured, the page is available for preview and claim requests return HTTP 503.
+**Preview with zero funds.** Run `lake exe foundra-faucet` in a shell without treasury configuration and open `http://127.0.0.1:3000/`. The local page is available and claims return HTTP 503 until an operator configures a treasury. The [offline verification suite](#verify-offline) uses a local RPC fixture and ephemeral keys.
+
+**Submit a devnet claim.** Foundra’s hosted endpoint is pending. Use the base URL of a configured faucet operator and a public Solana wallet address. The operator supplies the funds for the claim.
+
+```sh
+FAUCET_URL='https://faucet.example.org'
+RECIPIENT='REPLACE_WITH_YOUR_PUBLIC_SOLANA_ADDRESS'
+lake env lean --run examples/DevnetClaim.lean "$FAUCET_URL" "$RECIPIENT"
+```
+
+The CLI offers the same claim and a separate status lookup. Submit through the example or the CLI. Use the returned signature to check the existing claim.
+
+```sh
+lake exe foundra-faucet claim "$FAUCET_URL" "$RECIPIENT"
+SIGNATURE='REPLACE_WITH_TRANSACTION_SIGNATURE'
+lake exe foundra-faucet claim-status "$FAUCET_URL" "$SIGNATURE"
+```
+
+The returned JSON includes a `status` and a devnet Explorer link. If the receipt is `submitted` or `pending`, check its signature again until it reports `finalized` or `failed`. `finalized` confirms delivery. Open the Explorer link to inspect the transaction.
+
+## Use the client from a Lean project
+
+Set `lean-toolchain` to `leanprover/lean4:v4.36.0`. Add the pinned dependency to `lakefile.toml`, then run `lake update`.
+
+```toml
+[[require]]
+name = "FoundraFaucet"
+git = "https://github.com/Foundra-Labs/foundra-faucet.git"
+rev = "v0.2.0"
+```
+
+```lean
+import FoundraFaucet.Client
+
+open FoundraFaucet.Client
+
+def requestDevnetFunds (baseUrl recipient : String) : IO Receipt := do
+  let endpoint ← match parseEndpoint baseUrl with
+    | .ok endpoint => pure endpoint
+    | .error reason => throw (IO.userError reason)
+  claim endpoint recipient
+```
+
+`claim` returns a typed `Receipt` with a `Status`, an `Asset`, and a signature. Use `status endpoint receipt.signature` to get its latest status. Both functions use curl by default. Supply a fixture `Transport` to `claimWith` and `statusWith` to exercise your Lean code offline.
 
 ## Enable devnet claims
 
@@ -82,23 +126,23 @@ The balance check includes the new SOL grant or maximum token account rent, the 
 `POST /api/claims` accepts `application/json` with a `recipient` string and a `Content-Length` header. `GET /api/status?signature=…` checks the claim record and finalized Solana status. `GET /healthz` reports whether the service started with a verified devnet treasury.
 
 ```sh
-curl -fsS http://127.0.0.1:3000/api/claims \
+curl -fsS "$FAUCET_URL/api/claims" \
   -H 'Content-Type: application/json' \
   --data '{"recipient":"REPLACE_WITH_A_DEVNET_WALLET_ADDRESS"}'
 
-curl -fsS 'http://127.0.0.1:3000/api/status?signature=REPLACE_WITH_TRANSACTION_SIGNATURE'
+curl -fsS "$FAUCET_URL/api/status?signature=$SIGNATURE"
 ```
 
 A claim returns the signature, recipient, asset, Explorer URL, and next eligible claim time. SOL receipts include `lamports`. Token receipts include `mint`, `decimals`, and `amountBaseUnits` as a decimal string. HTTP 202 means submission or confirmation is pending. HTTP 200 with `status: finalized` confirms delivery. HTTP 422 reports a finalized transaction error. HTTP 429 means the daily allocation is currently full. HTTP 503 can mean the treasury is unavailable, below reserve, or serving another claim. Repeat an uncertain request with the same recipient to recover its receipt. During the first 90 seconds the faucet can resubmit the exact stored transaction if the RPC has no status for it. Status lookup is available for seven days.
 
-## Verify
+## Verify offline
 
 ```sh
 lake build
 python3 -B tests/test_e2e.py
 ```
 
-The integration suite uses an isolated HTTPS RPC fixture and ephemeral test keys. It independently checks the System Program transfer, SPL mint initialization, recipient token account derivation, grant instructions, Ed25519 signatures, retention across restarts, wrong-network rejection, reserve and daily limits, and recovery after an interrupted RPC response. Lean checks the admission proofs in `FoundraFaucet/Policy.lean` during the build.
+The integration suite runs locally without a funded treasury or live RPC. The isolated HTTPS fixture and ephemeral keys let it independently check the System Program transfer, SPL mint initialization, recipient token account derivation, grant instructions, Ed25519 signatures, retention across restarts, wrong-network rejection, reserve and daily limits, and recovery after an interrupted RPC response. Lean checks the admission proofs in `FoundraFaucet/Policy.lean` during the build.
 
 ## License
 

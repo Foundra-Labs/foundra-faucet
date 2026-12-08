@@ -402,6 +402,34 @@ class TestFaucet(unittest.TestCase):
             self.assertEqual(self.claim(port)[0], 503)
         self.assertEqual(self.rpc.calls, [])
 
+    def test_lean_client_claim_and_finalized_status(self):
+        recipient = base58(RECIPIENT)
+        with self.faucet() as port:
+            origin = f"http://127.0.0.1:{port}"
+            claimed = subprocess.run([BINARY, "claim", origin, recipient], capture_output=True, text=True, timeout=10, check=True)
+            receipt = json.loads(claimed.stdout)
+            self.assertEqual((receipt["status"], receipt["recipient"], receipt["lamports"]), ("submitted", recipient, GRANT))
+            self.assertEqual(receipt["network"], "devnet")
+            signature = receipt["signature"]
+            self.assertEqual(self.rpc.transfers, [(recipient, signature)])
+            self.rpc.finalized.add(signature)
+            endpoint = subprocess.run([BINARY, "claim-status", origin, signature], capture_output=True, text=True, timeout=10, check=True)
+            final = json.loads(endpoint.stdout)
+            self.assertEqual((final["status"], final["signature"], final["explorerUrl"]),
+                             ("finalized", signature, f"https://explorer.solana.com/tx/{signature}?cluster=devnet"))
+            self.assertEqual(self.rpc.transfers, [(recipient, signature)])
+
+    def test_lean_client_rejects_non_loopback_http_and_inactive_faucet(self):
+        recipient = base58(RECIPIENT)
+        unsafe = subprocess.run([BINARY, "claim", "http://example.com", recipient], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(unsafe.returncode, 0)
+        with self.faucet(keypair=False) as port:
+            origin = f"http://127.0.0.1:{port}"
+            inactive = subprocess.run([BINARY, "claim", origin, recipient], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(inactive.returncode, 0)
+            self.assertIn("503", inactive.stderr)
+        self.assertEqual(self.rpc.calls, [])
+
     def test_non_devnet_startup_is_rejected_without_sending(self):
         self.rpc.genesis = MAINNET
         self.assert_startup_fails("not devnet")
