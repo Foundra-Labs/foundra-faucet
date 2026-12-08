@@ -1,0 +1,7 @@
+/.lake/
+/tests/__pycache__/
+/var/
+/.env
+/.env.*
+/*-keypair.json
+/*.pem

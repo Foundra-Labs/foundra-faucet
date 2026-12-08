@@ -1,0 +1,11 @@
+name = "FoundraFaucet"
+version = "0.1.0"
+defaultTargets = ["foundra-faucet"]
+
+[[lean_lib]]
+name = "FoundraFaucet"
+globs = ["FoundraFaucet.+"]
+
+[[lean_exe]]
+name = "foundra-faucet"
+root = "Main"
