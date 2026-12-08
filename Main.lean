@@ -1,3 +1,4 @@
+import FoundraFaucet.Client
 import FoundraFaucet.Http
 import FoundraFaucet.Solana
 import FoundraFaucet.Store
@@ -300,7 +301,17 @@ private def createMint : IO Unit := do
     else
       prepareMintCreation client authority mint decimals dir
 
-private def usage := "foundra-faucet [serve|keygen|address|mint-keygen|mint-create]"
+private def clientEndpoint (origin : String) : IO Client.Endpoint :=
+  match Client.parseEndpoint origin with
+  | .ok endpoint => pure endpoint
+  | .error reason => throw (IO.userError reason)
+
+private def usage := "Foundra Faucet is a Lean 4 faucet for Solana devnet.\n\n\
+  foundra-faucet serve\n\
+  foundra-faucet claim <faucet-origin> <recipient-address>\n\
+  foundra-faucet claim-status <faucet-origin> <transaction-signature>\n\
+  foundra-faucet keygen|address|mint-keygen|mint-create\n\n\
+Claims and status checks print a JSON receipt. Use an HTTPS faucet origin or a local loopback origin."
 
 def run : List String → IO Unit
   | [] | ["serve"] => start
@@ -308,8 +319,14 @@ def run : List String → IO Unit
   | ["address"] => showTreasury
   | ["mint-keygen"] => createKeypair "FOUNDRA_FAUCET_MINT_KEYPAIR"
   | ["mint-create"] => createMint
+  | ["claim", origin, recipient] => do
+    let receipt ← Client.claim (← clientEndpoint origin) recipient
+    IO.println (toJson receipt).compress
+  | ["claim-status", origin, signature] => do
+    let receipt ← Client.status (← clientEndpoint origin) signature
+    IO.println (toJson receipt).compress
   | ["--help"] => IO.println usage
-  | _ => throw (IO.userError s!"Usage: {usage}")
+  | _ => throw (IO.userError usage)
 
 end FoundraFaucet
 
