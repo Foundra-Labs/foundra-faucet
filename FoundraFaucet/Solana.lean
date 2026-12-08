@@ -163,6 +163,16 @@ def balance (c : Client) (address : String) : IO Nat := do
   require (validAddress address) "Invalid Solana address."
   number (← field (← rpc c "getBalance" #[.str address, finalized]) "value")
 
+def currentFinalizedBalance (c : Client) (address : String) : IO Nat := do
+  require (validAddress address) "Invalid Solana address."
+  let slot ← number (← rpc c "getSlot" #[finalized])
+  let options := Json.mkObj [("commitment", .str "finalized"), ("minContextSlot", toJson slot)]
+  let result ← rpc c "getBalance" #[.str address, options]
+  let context ← field result "context"
+  let observedSlot ← number (← field context "slot")
+  require (observedSlot ≥ slot) "The finalized balance is behind the requested slot."
+  number (← field result "value")
+
 def blockHeight (c : Client) : IO Nat := do
   checkDevnet c
   number (← rpc c "getBlockHeight" #[finalized])
@@ -176,14 +186,18 @@ private def recentBlockhash (c : Client) : IO (ByteArray × Nat) := do
 private def quoteFee (c : Client) (message : ByteArray) : IO Nat := do
   number (← field (← rpc c "getFeeForMessage" #[.str (Wire.base64 message), confirmed]) "value")
 
-def prepare (c : Client) (wallet : Wallet) (recipient : String) (lamports : Nat) : IO SignedTransfer := do
-  let payer ← need (Wire.decode58 32 wallet.address) "Invalid faucet address."
+private def solGrantMessage (c : Client) (authority recipient : String) (lamports : Nat) :
+    IO (ByteArray × Nat) := do
+  let payer ← need (Wire.decode58 32 authority) "Invalid faucet address."
   let destination ← need (Wire.decode58 32 recipient) "Invalid Solana recipient."
-  require (recipient != wallet.address && recipient != systemProgram) "Choose a distinct Solana recipient."
+  require (recipient != authority && recipient != systemProgram) "Choose a distinct Solana recipient."
   require (lamports > 0 && lamports ≤ u64Max) "Invalid transfer amount."
   checkDevnet c
   let (blockhash, lastValidBlockHeight) ← recentBlockhash c
-  let message := Wire.transferMessage payer destination blockhash lamports
+  return (Wire.transferMessage payer destination blockhash lamports, lastValidBlockHeight)
+
+def prepare (c : Client) (wallet : Wallet) (recipient : String) (lamports : Nat) : IO SignedTransfer := do
+  let (message, lastValidBlockHeight) ← solGrantMessage c wallet.address recipient lamports
   let fee ← quoteFee c message
   let signature ← sign wallet message
   return {
@@ -222,10 +236,14 @@ def readMint (c : Client) (authority : Wallet) (address : String) : IO Mint := d
 private def rent (c : Client) (accountSize : Nat) : IO Nat := do
   number (← rpc c "getMinimumBalanceForRentExemption" #[toJson accountSize, finalized])
 
-private def signTokenMessage (c : Client) (authority : Wallet) (second : Option Wallet)
-    (message : ByteArray) (accountRent lastValidBlockHeight : Nat) : IO SignedTransfer := do
+private def quoteDebit (c : Client) (message : ByteArray) (accountRent : Nat) : IO Nat := do
   let fee := (← quoteFee c message) + accountRent
   require (fee ≤ u64Max) "The signed transfer debit exceeds the unsigned 64-bit range."
+  return fee
+
+private def signTokenMessage (c : Client) (authority : Wallet) (second : Option Wallet)
+    (message : ByteArray) (accountRent lastValidBlockHeight : Nat) : IO SignedTransfer := do
+  let fee ← quoteDebit c message accountRent
   let firstSignature ← sign authority message
   let signatures ← match second with
     | some wallet => do
@@ -250,11 +268,11 @@ def prepareMint (c : Client) (authority mintWallet : Wallet) (decimals : Nat) : 
   let message := TokenWire.createMintMessage authorityKey mintKey blockhash (UInt8.ofNat decimals) accountRent
   signTokenMessage c authority (some mintWallet) message accountRent lastValidBlockHeight
 
-def prepareTokenGrant (c : Client) (authority : Wallet) (mint : Mint) (recipient : String)
-    (amount : Nat) : IO SignedTransfer := do
+private def tokenGrantMessage (c : Client) (authority : String) (mint : Mint) (recipient : String)
+    (amount : Nat) : IO (ByteArray × Nat × Nat) := do
   require (mint.decimals ≤ 255 && amount > 0 && amount ≤ u64Max) "Invalid SPL token amount or decimals."
   require (recipient != systemProgram) "Choose a wallet as the SPL token recipient."
-  let authorityKey ← need (Wire.decode58 32 authority.address) "Invalid SPL mint authority."
+  let authorityKey ← need (Wire.decode58 32 authority) "Invalid SPL mint authority."
   let mintKey ← need (Wire.decode58 32 mint.address) "Invalid SPL mint address."
   let recipientKey ← need (Wire.decode58 32 recipient) "Invalid SPL token recipient."
   checkDevnet c
@@ -263,7 +281,26 @@ def prepareTokenGrant (c : Client) (authority : Wallet) (mint : Mint) (recipient
   let (blockhash, lastValidBlockHeight) ← recentBlockhash c
   let message := TokenWire.grantMessage authorityKey mintKey recipientKey ata blockhash
     amount (UInt8.ofNat mint.decimals)
+  return (message, accountRent, lastValidBlockHeight)
+
+def prepareTokenGrant (c : Client) (authority : Wallet) (mint : Mint) (recipient : String)
+    (amount : Nat) : IO SignedTransfer := do
+  let (message, accountRent, lastValidBlockHeight) ← tokenGrantMessage c authority.address mint recipient amount
   signTokenMessage c authority none message accountRent lastValidBlockHeight
+
+/-- Quote the one-signer grant with a representative public recipient. No private key is needed. -/
+def quoteGrantFee (c : Client) (authority : String) (mint : Option Mint) (amount : Nat) : IO Nat := do
+  -- The recipient changes neither the signer count nor the conservatively charged token account rent.
+  let placeholders := (#[1, 2, 3] : Array UInt8).map (fun byte => Wire.base58 ⟨Array.replicate 32 byte⟩)
+  let recipient ← need (placeholders.find? (fun address => address != authority &&
+    mint.all (·.address != address))) "Could not construct a representative grant."
+  match mint with
+  | none =>
+    let (message, _) ← solGrantMessage c authority recipient amount
+    quoteFee c message
+  | some mint =>
+    let (message, accountRent, _) ← tokenGrantMessage c authority mint recipient amount
+    quoteDebit c message accountRent
 
 private def supportedSolTransfer (message : ByteArray) : Bool :=
   if message.size == 150 then

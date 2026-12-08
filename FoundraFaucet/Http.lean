@@ -20,6 +20,7 @@ structure App where
   status : String → IO Reply
   health : IO Reply
   token : Option Web.TokenView := none
+  availability : Option (Option String → IO Reply) := none
 
 private abbrev RequestIO := Request Body.Stream
 private abbrev ResponseIO := ContextAsync (Response Body.Full)
@@ -155,6 +156,20 @@ private def methodError (allow : String) : ResponseIO :=
   let body := Json.mkObj [("error", .str "Method not allowed.")]
   respond .methodNotAllowed "application/json" body.compress (some allow)
 
+private def availability (app : App) (query : Option URI.Query) : ResponseIO := do
+  let some check := app.availability | do
+    reply app .api (errorReply .notFound "Page not found" "This route does not exist.")
+  let recipient : Option (Option String) := match query.map URI.Query.toArray with
+    | none | some #[] => some none
+    | some #[(key, some value)] => do
+      if key.decode != some "recipient" then none else
+        let decoded ← value.decode
+        if decoded.isEmpty then none else some (some decoded)
+    | _ => none
+  let some recipient := recipient | do
+    reply app .api (errorReply .badRequest "Invalid availability query" "Use at most one recipient address.")
+  reply app .api (← runCallback (check recipient))
+
 private def route (app : App) (request : RequestIO) : ResponseIO := do
   let .originForm path query := request.line.uri | do
     reply app .api (errorReply .badRequest "Invalid request target" "Use an origin-form request target.")
@@ -169,6 +184,7 @@ private def route (app : App) (request : RequestIO) : ResponseIO := do
     else methodError "GET"
   | "/claim" => if method == .post then claim app .browser request else methodError "POST"
   | "/api/claims" => if method == .post then claim app .api request else methodError "POST"
+  | "/api/availability" => if method == .get then availability app query else methodError "GET"
   | "/api/status" => if method == .get then status app query else methodError "GET"
   | "/healthz" =>
     if method == .get then reply app .api (← runCallback app.health) else methodError "GET"
