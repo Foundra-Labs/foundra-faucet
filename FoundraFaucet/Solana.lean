@@ -163,15 +163,13 @@ def balance (c : Client) (address : String) : IO Nat := do
   require (validAddress address) "Invalid Solana address."
   number (← field (← rpc c "getBalance" #[.str address, finalized]) "value")
 
-def currentFinalizedBalance (c : Client) (address : String) : IO Nat := do
-  require (validAddress address) "Invalid Solana address."
-  let slot ← number (← rpc c "getSlot" #[finalized])
-  let options := Json.mkObj [("commitment", .str "finalized"), ("minContextSlot", toJson slot)]
-  let result ← rpc c "getBalance" #[.str address, options]
+private def checkContextSlot (result : Json) (floor : Nat) : IO Unit := do
   let context ← field result "context"
   let observedSlot ← number (← field context "slot")
-  require (observedSlot ≥ slot) "The finalized balance is behind the requested slot."
-  number (← field result "value")
+  require (observedSlot ≥ floor) "The RPC snapshot is behind the requested finalized slot."
+
+private def finalizedAt (slot : Nat) : List (String × Json) :=
+  [("commitment", .str "finalized"), ("minContextSlot", toJson slot)]
 
 def blockHeight (c : Client) : IO Nat := do
   checkDevnet c
@@ -207,14 +205,8 @@ def prepare (c : Client) (wallet : Wallet) (recipient : String) (lamports : Nat)
     lastValidBlockHeight? := some lastValidBlockHeight
   }
 
-def findMint (c : Client) (authority : Wallet) (address : String)
-    (commitment : String := "finalized") : IO (Option Mint) := do
-  require (validAddress address) "Invalid SPL mint address."
-  require (commitment == "finalized" || commitment == "confirmed") "Invalid mint read commitment."
-  let authorityKey ← need (Wire.decode58 32 authority.address) "Invalid SPL mint authority."
-  checkDevnet c
-  let options := Json.mkObj [("commitment", .str commitment), ("encoding", .str "base64")]
-  let account ← field (← rpc c "getAccountInfo" #[.str address, options]) "value"
+private def decodeMint (authorityKey : ByteArray) (address : String) (account : Json) :
+    IO (Option (Mint × Nat)) := do
   if account == .null then return none
   let owner ← field account "owner"
   let executable ← field account "executable"
@@ -228,10 +220,38 @@ def findMint (c : Client) (authority : Wallet) (address : String)
   require ((bytes.extract 0 4).data == #[1, 0, 0, 0] && (bytes.extract 4 36).data == authorityKey.data)
     "The SPL mint authority differs from the faucet wallet."
   require ((bytes.extract 46 50).data == #[0, 0, 0, 0]) "The SPL mint must have no freeze authority."
-  return some ⟨address, bytes[44]!.toNat⟩
+  let supply := (bytes.extract 36 44).data.foldr (fun byte rest => rest * 256 + byte.toNat) 0
+  return some (⟨address, bytes[44]!.toNat⟩, supply)
+
+def findMint (c : Client) (authority : Wallet) (address : String)
+    (commitment : String := "finalized") : IO (Option Mint) := do
+  require (validAddress address) "Invalid SPL mint address."
+  require (commitment == "finalized" || commitment == "confirmed") "Invalid mint read commitment."
+  let authorityKey ← need (Wire.decode58 32 authority.address) "Invalid SPL mint authority."
+  checkDevnet c
+  let options := Json.mkObj [("commitment", .str commitment), ("encoding", .str "base64")]
+  let account ← field (← rpc c "getAccountInfo" #[.str address, options]) "value"
+  return (← decodeMint authorityKey address account).map Prod.fst
 
 def readMint (c : Client) (authority : Wallet) (address : String) : IO Mint := do
   need (← findMint c authority address) "The SPL mint is missing on devnet."
+
+/-- Read a floor-checked finalized treasury balance and verify the configured mint can issue the grant. -/
+def availabilityBalance (c : Client) (authority : String) (mint : Option Mint) (grant : Nat) : IO Nat := do
+  let authorityKey ← need (Wire.decode58 32 authority) "Invalid faucet address."
+  let slot ← number (← rpc c "getSlot" #[finalized])
+  let floor := finalizedAt slot
+  if let some configured := mint then
+    let options := Json.mkObj (("encoding", .str "base64") :: floor)
+    let snapshot ← rpc c "getAccountInfo" #[.str configured.address, options]
+    checkContextSlot snapshot slot
+    let account ← field snapshot "value"
+    let (current, supply) ← need (← decodeMint authorityKey configured.address account) "The SPL mint is missing."
+    require (current.decimals == configured.decimals && supply + grant ≤ u64Max)
+      "The SPL mint cannot issue the configured grant."
+  let snapshot ← rpc c "getBalance" #[.str authority, Json.mkObj floor]
+  checkContextSlot snapshot slot
+  number (← field snapshot "value")
 
 private def rent (c : Client) (accountSize : Nat) : IO Nat := do
   number (← rpc c "getMinimumBalanceForRentExemption" #[toJson accountSize, finalized])

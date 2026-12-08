@@ -3,6 +3,7 @@ import FoundraFaucet.Http
 import FoundraFaucet.Solana
 import FoundraFaucet.Store
 import Std.Sync.Mutex
+import Std.Sync.Semaphore
 
 namespace FoundraFaucet
 
@@ -109,6 +110,7 @@ private structure Service where
   limits : Limits
   state : FilePath
   gate : Std.Mutex Unit
+  availabilityGate : Std.Semaphore
 
 private def send (service : Service) (claim : Claim) : IO Http.Reply := do
   try
@@ -183,15 +185,19 @@ private def checkAvailability (service : Service) (recipient : Option String) : 
   try
     if let some reason := availabilityDenial service.limits (← readActive) recipient then
       return respond reason 200
-    let fee ← Solana.quoteGrantFee service.client wallet service.mint service.limits.grant
-    let balance ← Solana.currentFinalizedBalance service.client wallet
-    -- Refresh the atomically replaced ledger after RPC so a claim saved while quoting counts.
-    let active ← readActive
-    if let some reason := availabilityDenial service.limits active recipient then
-      return respond reason 200
-    let lamports := if service.mint.isSome then 0 else service.limits.grant
-    let state := if balance ≥ requiredBalance service.limits lamports fee active then "available" else "treasury_low"
-    return respond state 200
+    unless ← service.availabilityGate.tryAcquire do return respond "busy" 503
+    try
+      let fee ← Solana.quoteGrantFee service.client wallet service.mint service.limits.grant
+      let balance ← Solana.availabilityBalance service.client wallet service.mint service.limits.grant
+      -- Refresh the atomically replaced ledger after RPC so a claim saved while quoting counts.
+      let active ← readActive
+      if let some reason := availabilityDenial service.limits active recipient then
+        return respond reason 200
+      let lamports := if service.mint.isSome then 0 else service.limits.grant
+      let state := if balance ≥ requiredBalance service.limits lamports fee active then "available" else "treasury_low"
+      return respond state 200
+    finally
+      service.availabilityGate.release
   catch _ =>
     return respond "unavailable" 503
 
@@ -236,7 +242,8 @@ private def start : IO Unit := do
     let limits ← loadLimits mint
     let amount := formatAmount limits.grant ((mint.map (·.decimals)).getD 9)
     Store.withLedger dir wallet.address mintAddress do
-      let service : Service := { wallet, client, mint, limits, state := dir, gate := ← Std.Mutex.new () }
+      let availabilityGate ← Std.Semaphore.new 2
+      let service : Service := { wallet, client, mint, limits, state := dir, availabilityGate, gate := ← Std.Mutex.new () }
       Http.serve {
         amount
         faucet := some wallet.address

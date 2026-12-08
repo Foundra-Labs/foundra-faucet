@@ -134,7 +134,7 @@ curl -sS "$FAUCET_URL/api/availability"
 curl -sS --get "$FAUCET_URL/api/availability" --data-urlencode "recipient=$RECIPIENT"
 ```
 
-HTTP 200 reports `available`, `cooldown`, `daily_limit`, or `treasury_low` in `status`. The `available` boolean is true only when the rolling policy, account rent and fee quote, reserve, and active claim liabilities allow a new grant. HTTP 400 indicates an invalid query or recipient. HTTP 503 reports `inactive` for an unconfigured treasury or `unavailable` when the ledger or a live RPC check fails. Each check that reaches the treasury reads a fresh finalized balance and rejects a balance behind the RPC’s reported finalized slot. Responses use `Cache-Control: no-store`.
+HTTP 200 reports `available`, `cooldown`, `daily_limit`, or `treasury_low` in `status`. The `available` boolean is true only when the rolling policy, account rent and fee quote, reserve, and active claim liabilities allow a new grant. HTTP 400 indicates an invalid query or recipient. HTTP 503 reports `inactive` for an unconfigured treasury, `unavailable` when a ledger or live RPC check fails, or `busy` when both availability RPC slots are in use. Each check that reaches the treasury reads the finalized balance and rejects responses behind the RPC’s reported finalized slot. SPL checks also verify the current mint authority, decimals and supply capacity at finalized commitment. Responses use `Cache-Control: no-store`.
 
 Availability is a point-in-time read. A later `POST /api/claims` applies the policy again against current state. To recover a claim during `cooldown`, submit the original recipient through the claim endpoint or check its receipt by signature.
 

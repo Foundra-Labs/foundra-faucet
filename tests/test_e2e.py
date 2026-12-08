@@ -139,6 +139,9 @@ class Rpc:
         self.finalized_slot = 12
         self.balance_slot = 12
         self.balance_options = []
+        self.hold_availability_slots = False
+        self.slot_requests_started = threading.Semaphore(0)
+        self.release_slot_responses = threading.Event()
         self.calls = []
         self.quoted_recipients = []
         self.failures = []
@@ -148,6 +151,10 @@ class Rpc:
         self.mint_public = None
         self.mint_exists = False
         self.mint_authority = wallet
+        self.mint_decimals = TOKEN_DECIMALS
+        self.mint_supply = 0
+        self.mint_slot = 12
+        self.mint_options = []
         self.freeze_authority = None
         self.finalized = set()
         self.lose_send_response = False
@@ -162,7 +169,11 @@ class Rpc:
             def do_POST(self):
                 try:
                     body = self.rfile.read(int(self.headers["Content-Length"]))
-                    result = rpc.handle(json.loads(body))
+                    request = json.loads(body)
+                    result = rpc.handle(request)
+                    if rpc.hold_availability_slots and request["method"] == "getSlot":
+                        rpc.slot_requests_started.release()
+                        assert rpc.release_slot_responses.wait(timeout=8), "Timed out holding the availability RPC"
                     if result is None:
                         self.close_connection = True
                         return
@@ -275,11 +286,13 @@ class Rpc:
         address, options = params
         assert options["commitment"] in ("confirmed", "finalized") and options["encoding"] == "base64"
         if address == base58(self.mint):
+            self.mint_options.append(options)
             freeze = (1).to_bytes(4, "little") + self.freeze_authority if self.freeze_authority else bytes(36)
-            mint_data = (1).to_bytes(4, "little") + self.mint_authority + bytes(8) + bytes([TOKEN_DECIMALS, 1]) + freeze
+            mint_data = ((1).to_bytes(4, "little") + self.mint_authority + self.mint_supply.to_bytes(8, "little")
+                         + bytes([self.mint_decimals, 1]) + freeze)
             value = {"data": [base64.b64encode(mint_data).decode("ascii"), "base64"], "executable": False,
                      "lamports": MINT_RENT, "owner": base58(TOKEN_PROGRAM), "rentEpoch": 0, "space": 82}
-            return {"context": {"slot": 12}, "value": value if self.mint_exists else None}
+            return {"context": {"slot": self.mint_slot}, "value": value if self.mint_exists else None}
         expected = {base58(associated_token_address(owner, self.mint)) for owner in (RECIPIENT, OTHER_RECIPIENT)}
         assert address in expected, "Unexpected token account lookup"
         return {"context": {"slot": 12}, "value": None}
@@ -487,6 +500,26 @@ class TestFaucet(unittest.TestCase):
             self.assertEqual(http(port, "GET", "/healthz")[1]["status"], "ready")
             self.assertEqual(len(self.rpc.calls), before)
 
+    def test_availability_bounds_rpc_fanout_without_blocking_claims(self):
+        self.rpc.hold_availability_slots = True
+        with self.faucet() as port, ThreadPoolExecutor(max_workers=2) as requests:
+            queued = [requests.submit(self.availability, port) for _ in range(2)]
+            try:
+                for _ in queued:
+                    self.assertTrue(self.rpc.slot_requests_started.acquire(timeout=5))
+                before = len(self.rpc.calls)
+                status, result = self.availability(port)
+                self.assertEqual((status, result["available"], result["status"]), (503, False, "busy"))
+                self.assertEqual(len(self.rpc.calls), before)
+                self.assertEqual(self.claim(port)[0], 202)
+            finally:
+                self.rpc.release_slot_responses.set()
+            for pending in queued:
+                status, result = pending.result(timeout=10)
+                self.assertEqual((status, result["available"]), (200, True))
+            self.assertTrue(self.availability(port)[1]["available"])
+        self.assertEqual(len(self.rpc.transfers), 1)
+
     def test_availability_fails_closed_on_stale_or_invalid_rpc(self):
         with self.faucet() as port:
             self.assertTrue(self.availability(port)[1]["available"])
@@ -516,6 +549,28 @@ class TestFaucet(unittest.TestCase):
             self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
         self.assertEqual(self.rpc.transfers, [])
         self.assertIn("getMinimumBalanceForRentExemption", self.rpc.calls)
+
+    def test_token_availability_revalidates_finalized_mint_authority_and_supply(self):
+        mint = self.register_mint()
+        self.rpc.mint_supply = (1 << 64) - 1 - TOKEN_GRANT
+        with self.faucet(mint=mint) as port:
+            self.assertTrue(self.availability(port)[1]["available"])
+            self.assertEqual(self.rpc.mint_options[-1], {
+                "encoding": "base64", "commitment": "finalized", "minContextSlot": self.rpc.finalized_slot})
+            for field, value in (("mint_slot", self.rpc.finalized_slot - 1), ("mint_exists", False),
+                                 ("mint_authority", OTHER_RECIPIENT), ("freeze_authority", OTHER_RECIPIENT),
+                                 ("mint_decimals", TOKEN_DECIMALS + 1), ("mint_supply", self.rpc.mint_supply + 1)):
+                with self.subTest(field=field):
+                    original = getattr(self.rpc, field)
+                    try:
+                        setattr(self.rpc, field, value)
+                        status, result = self.availability(port)
+                        self.assertEqual((status, result["available"], result["status"]), (503, False, "unavailable"))
+                    finally:
+                        setattr(self.rpc, field, original)
+            self.assertTrue(self.availability(port)[1]["available"])
+            self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
+        self.assertEqual(self.rpc.transfers, [])
 
     def test_lean_client_claim_and_finalized_status(self):
         recipient = base58(RECIPIENT)
