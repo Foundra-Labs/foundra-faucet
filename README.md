@@ -6,7 +6,9 @@ The service, client, page rendering, claim policy, Solana transaction encoding, 
 
 ## Lean 4 quickstart
 
-Use Linux with Elan, OpenSSL 3, curl, and GNU coreutils. The repository pins Lean 4.36.0. The quickstart uses release `v0.2.0`.
+For a browser claim, enter your public Solana address in the hosted faucet. The page shows the current grant. Claims depend on the treasury balance and the daily limits. [Open Foundra Faucet](https://faucet.foundralabs.com/)
+
+For Lean and CLI claims, use Linux with Elan, OpenSSL 3, curl, and GNU coreutils. The repository pins Lean 4.36.0. The quickstart uses release `v0.2.0`.
 
 ```sh
 git clone --branch v0.2.0 --depth 1 https://github.com/Foundra-Labs/foundra-faucet.git
@@ -16,10 +18,10 @@ lake build
 
 **Preview with zero funds.** Run `lake exe foundra-faucet` in a shell without treasury configuration and open `http://127.0.0.1:3000/`. The local page is available and claims return HTTP 503 until an operator configures a treasury. The [offline verification suite](#verify-offline) uses a local RPC fixture and ephemeral keys.
 
-**Submit a devnet claim.** Foundra’s hosted endpoint is pending. Use the base URL of a configured faucet operator and a public Solana wallet address. The operator supplies the funds for the claim.
+**Submit a devnet claim.** Use the hosted faucet or replace `FAUCET_URL` with your own configured faucet origin. Supply only your public Solana address.
 
 ```sh
-FAUCET_URL='https://faucet.example.org'
+FAUCET_URL='https://faucet.foundralabs.com'
 RECIPIENT='REPLACE_WITH_YOUR_PUBLIC_SOLANA_ADDRESS'
 lake env lean --run examples/DevnetClaim.lean "$FAUCET_URL" "$RECIPIENT"
 ```
