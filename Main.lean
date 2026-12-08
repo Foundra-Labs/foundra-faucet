@@ -59,6 +59,24 @@ private def assetFields : Option Solana.Mint → List (String × Json)
   | none => [("asset", toJson "sol")]
   | some mint => [("asset", toJson "spl-token"), ("mint", toJson mint.address), ("decimals", toJson mint.decimals)]
 
+private def availabilityNotice (state : String) : Web.Notice :=
+  match state with
+  | "available" => {
+      title := "Claims are available"
+      kind := "success"
+      detail := "Enter a wallet address to request the current devnet grant." }
+  | "daily_limit" => {
+      title := "Daily faucet limit reached"
+      kind := "error"
+      detail := "Try again as earlier claims leave the 24-hour window." }
+  | "treasury_low" => {
+      title := "Treasury needs a top-up"
+      kind := "error"
+      detail := "The faucet has reached its devnet reserve." }
+  | "busy" => { title := "Availability check is busy", kind := "pending", detail := "Try the check again shortly." }
+  | "inactive" => unconfigured.notice
+  | _ => unavailable.notice
+
 private def availabilityReply (limits : Limits) (mint : Option Solana.Mint) (state : String)
     (code : Nat) : Http.Reply :=
   let grant := if mint.isSome then ("amountBaseUnits", toJson (toString limits.grant))
@@ -66,7 +84,7 @@ private def availabilityReply (limits : Limits) (mint : Option Solana.Mint) (sta
   { code
     json := Json.mkObj ([("status", toJson state), ("available", toJson (state == "available")),
       ("network", toJson "devnet"), grant] ++ assetFields mint)
-    notice := unconfigured.notice }
+    notice := availabilityNotice state }
 
 private def health (wallet : Option String) (mint : Option Solana.Mint) : Http.Reply :=
   let state := if wallet.isSome then "ready" else "inactive"

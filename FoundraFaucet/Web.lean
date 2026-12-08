@@ -201,6 +201,7 @@ button:disabled { background: #38374c; color: #dad8f0; cursor: default; }
 .notice.error { border-color: #875b78; background: #301d2d; }
 .notice.error strong { color: #ffd2e5; }
 .receipt-links { display: flex; gap: 7px 16px; flex-wrap: wrap; margin-top: 8px; font-size: .85rem; }
+.availability-link { display: inline-block; margin-bottom: 14px; font-size: .86rem; }
 .support { display: grid; grid-template-columns: minmax(0, .95fr) minmax(0, 1fr); gap: 14px; margin-top: 16px; }
 .support.has-mint { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .support section {
@@ -248,7 +249,7 @@ footer { border-top: 1px solid #29283a; }
 "#
 
 def page (amount : String) (faucet : Option String) (notice : Option Notice := none)
-    (recipient : String := "") (token : Option TokenView := none) : String :=
+    (recipient : String := "") (token : Option TokenView := none) (canCheckAvailability := false) : String :=
   let tokenMode := token.isSome
   let configured := faucet.any (base58 · 32 44) && token.all validMint
   let heading := if tokenMode then "Solana devnet token faucet" else "Solana devnet faucet"
@@ -263,6 +264,8 @@ def page (amount : String) (faucet : Option String) (notice : Option Notice := n
   let action := if tokenMode then "Mint test tokens" else "Request test SOL"
   let button := if configured then s!"<button type='submit'>{action}</button>" else
     "<button type='submit' disabled>Faucet unavailable</button>"
+  let availabilityLink := if canCheckAvailability then
+    "<a class='availability-link' href='/availability#claim'>Check availability</a>" else ""
   s!"<!doctype html>
 <html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'>
 <meta name='color-scheme' content='dark'><meta name='description' content='Request {unit} for Solana devnet development.'>
@@ -282,6 +285,7 @@ def page (amount : String) (faucet : Option String) (notice : Option Notice := n
 <section class='claim' id='claim' aria-labelledby='claim-title'>
 <h2 id='claim-title'>Fund a wallet</h2>
 <p class='quantity'><strong>{escape amount} {unit}</strong> per successful claim</p>
+{availabilityLink}
 {noticePanel notice}
 <form class='claim-form' action='/claim' method='post'>
 <label for='recipient'>Wallet address</label>

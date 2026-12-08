@@ -127,6 +127,8 @@ The balance check includes the new SOL grant or maximum token account rent, the 
 
 ### Claim availability
 
+Select **Check availability** next to the grant on the faucet page to see its current availability before you enter a wallet address.
+
 `GET /api/availability` reports the configured grant and whether the faucet can currently issue a new one. Supply `recipient` only to check that wallet’s rolling cooldown. Its address is used locally for that check. The response contains the devnet asset and exact grant amount in `lamports` for SOL or `amountBaseUnits` for SPL tokens, with `mint` and `decimals` for SPL tokens.
 
 ```sh

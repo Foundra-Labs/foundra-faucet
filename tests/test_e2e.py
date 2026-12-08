@@ -463,6 +463,32 @@ class TestFaucet(unittest.TestCase):
             self.assertEqual(http(port, "GET", "/healthz")[1]["status"], "ready")
         self.assertEqual(self.rpc.transfers, [])
 
+    def test_browser_checks_global_availability_without_wallet_or_scripts(self):
+        with self.faucet() as port:
+            before = len(self.rpc.calls)
+            status, home = http(port, "GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b"href='/availability#claim'>Check availability</a>", home)
+            self.assertEqual(len(self.rpc.calls), before)
+            recipient = base58(RECIPIENT)
+            status, invalid = http(port, "GET", f"/availability?recipient={recipient}")
+            self.assertEqual(status, 400)
+            self.assertNotIn(recipient.encode(), invalid)
+            self.assertEqual(len(self.rpc.calls), before)
+            status, result = http(port, "GET", "/availability")
+            self.assertEqual(status, 200)
+            self.assertIn(b"<strong>Claims are available</strong>", result)
+            self.assertIn(b"<strong>0.25 test SOL</strong>", result)
+            self.assertIn(b"action='/claim' method='post'", result)
+            self.assertIn(b"name='recipient' type='text' value=''", result)
+            self.assertNotIn(b"<script", result)
+            self.rpc.balance = 0
+            status, result = http(port, "GET", "/availability")
+            self.assertEqual(status, 200)
+            self.assertIn(b"<strong>Treasury needs a top-up</strong>", result)
+            self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
+        self.assertEqual(self.rpc.transfers, [])
+
     def test_availability_counts_pending_liability_and_reports_cooldown(self):
         self.rpc.lose_send_response = True
         with self.faucet() as port:
