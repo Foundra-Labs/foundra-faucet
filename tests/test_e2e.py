@@ -136,7 +136,14 @@ class Rpc:
         self.wallet = wallet
         self.genesis = DEVNET
         self.balance = 5_000_000_000
+        self.finalized_slot = 12
+        self.balance_slot = 12
+        self.balance_options = []
+        self.hold_availability_slots = False
+        self.slot_requests_started = threading.Semaphore(0)
+        self.release_slot_responses = threading.Event()
         self.calls = []
+        self.quoted_recipients = []
         self.failures = []
         self.transfers = []
         self.mint_creations = []
@@ -144,6 +151,10 @@ class Rpc:
         self.mint_public = None
         self.mint_exists = False
         self.mint_authority = wallet
+        self.mint_decimals = TOKEN_DECIMALS
+        self.mint_supply = 0
+        self.mint_slot = 12
+        self.mint_options = []
         self.freeze_authority = None
         self.finalized = set()
         self.lose_send_response = False
@@ -158,7 +169,11 @@ class Rpc:
             def do_POST(self):
                 try:
                     body = self.rfile.read(int(self.headers["Content-Length"]))
-                    result = rpc.handle(json.loads(body))
+                    request = json.loads(body)
+                    result = rpc.handle(request)
+                    if rpc.hold_availability_slots and request["method"] == "getSlot":
+                        rpc.slot_requests_started.release()
+                        assert rpc.release_slot_responses.wait(timeout=8), "Timed out holding the availability RPC"
                     if result is None:
                         self.close_connection = True
                         return
@@ -198,7 +213,14 @@ class Rpc:
                 return self.genesis
             if method == "getBalance":
                 assert params[0] == base58(self.wallet)
-                return {"context": {"slot": 12}, "value": self.balance}
+                assert params[1]["commitment"] == "finalized"
+                if "minContextSlot" in params[1]:
+                    assert params[1]["minContextSlot"] == self.finalized_slot
+                self.balance_options.append(params[1])
+                return {"context": {"slot": self.balance_slot}, "value": self.balance}
+            if method == "getSlot":
+                assert params == [{"commitment": "finalized"}]
+                return self.finalized_slot
             if method == "getLatestBlockhash":
                 return {"context": {"slot": 12}, "value": {
                     "blockhash": base58(BLOCKHASH), "lastValidBlockHeight": 1000}}
@@ -206,7 +228,8 @@ class Rpc:
                 return 13
             if method == "getFeeForMessage":
                 message = base64.b64decode(params[0], validate=True)
-                self.check_message(message)
+                _, recipient = self.check_message(message, quote=True)
+                self.quoted_recipients.append(recipient)
                 return {"context": {"slot": 12}, "value": 5_000 * message[0]}
             if method == "getMinimumBalanceForRentExemption":
                 assert self.mint is not None
@@ -263,21 +286,26 @@ class Rpc:
         address, options = params
         assert options["commitment"] in ("confirmed", "finalized") and options["encoding"] == "base64"
         if address == base58(self.mint):
+            self.mint_options.append(options)
             freeze = (1).to_bytes(4, "little") + self.freeze_authority if self.freeze_authority else bytes(36)
-            mint_data = (1).to_bytes(4, "little") + self.mint_authority + bytes(8) + bytes([TOKEN_DECIMALS, 1]) + freeze
+            mint_data = ((1).to_bytes(4, "little") + self.mint_authority + self.mint_supply.to_bytes(8, "little")
+                         + bytes([self.mint_decimals, 1]) + freeze)
             value = {"data": [base64.b64encode(mint_data).decode("ascii"), "base64"], "executable": False,
                      "lamports": MINT_RENT, "owner": base58(TOKEN_PROGRAM), "rentEpoch": 0, "space": 82}
-            return {"context": {"slot": 12}, "value": value if self.mint_exists else None}
+            return {"context": {"slot": self.mint_slot}, "value": value if self.mint_exists else None}
         expected = {base58(associated_token_address(owner, self.mint)) for owner in (RECIPIENT, OTHER_RECIPIENT)}
         assert address in expected, "Unexpected token account lookup"
         return {"context": {"slot": 12}, "value": None}
 
-    def check_message(self, message):
+    def check_message(self, message, *, quote=False):
         """Validate the canonical instructions and every account's signer and write scope."""
+        recipients = (RECIPIENT, OTHER_RECIPIENT)
+        if quote:
+            recipients += tuple(bytes([value]) * 32 for value in (1, 2, 3))
         if self.mint is not None:
-            return self.check_token_message(message)
+            return self.check_token_message(message, recipients)
         recipient = message[36:68]
-        assert recipient in (RECIPIENT, OTHER_RECIPIENT), "Unexpected transfer recipient"
+        assert recipient in recipients, "Unexpected transfer recipient"
         header = bytes([1, 0, 1, 3])  # One signer, one read-only unsigned key, three keys.
         instruction = bytes([1, 2, 2, 0, 1, 12])  # One instruction, System Program, payer and recipient.
         instruction_data = (2).to_bytes(4, "little") + GRANT.to_bytes(8, "little")
@@ -285,7 +313,7 @@ class Rpc:
         assert message == expected, "Unexpected Solana transfer message or grant amount"
         return "sol", base58(recipient)
 
-    def check_token_message(self, message):
+    def check_token_message(self, message, recipients):
         header, keys, instructions = parse_legacy_message(message)
         assert keys[0] == self.wallet
         if header[0] == 2:
@@ -299,7 +327,7 @@ class Rpc:
         assert header == (1, 0, 4) and len(keys) == 7
         program, accounts, create = instructions[0]
         payer, ata, recipient, mint, system, token = accounts
-        assert recipient in (RECIPIENT, OTHER_RECIPIENT)
+        assert recipient in recipients
         assert {keys[1], keys[2]} == {ata, self.mint}
         assert set(keys[3:]) == {recipient, SYSTEM_PROGRAM, TOKEN_PROGRAM, ATA_PROGRAM}
         assert ata == associated_token_address(recipient, self.mint), "Recipient associated token address did not match"
@@ -396,11 +424,179 @@ class TestFaucet(unittest.TestCase):
     def claim(self, port, recipient=RECIPIENT):
         return http(port, "POST", "/api/claims", {"recipient": base58(recipient)})
 
+    def availability(self, port, recipient=None):
+        path = "/api/availability"
+        if recipient is not None:
+            path += f"?recipient={base58(recipient)}"
+        return http(port, "GET", path)
+
     def test_preview_refuses_claim_without_wallet(self):
         with self.faucet(keypair=False) as port:
             self.assertEqual(http(port, "GET", "/healthz")[1]["status"], "inactive")
             self.assertEqual(self.claim(port)[0], 503)
+            status, availability = self.availability(port)
+            self.assertEqual(status, 503)
+            self.assertEqual((availability["available"], availability["status"]), (False, "inactive"))
         self.assertEqual(self.rpc.calls, [])
+
+    def test_availability_reads_effective_grant_without_reserving_or_sending(self):
+        self.rpc.balance = 1_000_000_000 + GRANT + 5_000
+        with self.faucet() as port:
+            ledger = self.state / "claims.json"
+            original = ledger.read_bytes()
+            before = len(self.rpc.calls)
+            expected = (200, {"available": True, "status": "available", "network": "devnet",
+                              "asset": "sol", "lamports": GRANT})
+            self.assertEqual(self.availability(port), expected)
+            self.assertEqual(self.availability(port), expected)
+            self.assertEqual(self.availability(port, RECIPIENT), expected)
+            self.assertEqual(ledger.read_bytes(), original)
+            self.assertEqual(self.rpc.calls[before:], ["getGenesisHash", "getLatestBlockhash", "getFeeForMessage",
+                                                     "getSlot", "getBalance"] * 3)
+            self.assertEqual(self.rpc.balance_options, [{"commitment": "finalized", "minContextSlot": 12}] * 3)
+            self.assertEqual(self.rpc.quoted_recipients, [base58(bytes([1]) * 32)] * 3)
+            before = len(self.rpc.calls)
+            self.assertEqual(http(port, "POST", "/api/availability", {})[0], 405)
+            for query in ("recipient", "recipient=", "recipient=not-a-wallet", "recipient=a&recipient=b", "wallet=x"):
+                self.assertEqual(http(port, "GET", f"/api/availability?{query}")[0], 400)
+            self.assertEqual(len(self.rpc.calls), before)
+            self.assertEqual(http(port, "GET", "/healthz")[1]["status"], "ready")
+        self.assertEqual(self.rpc.transfers, [])
+
+    def test_browser_checks_global_availability_without_wallet_or_scripts(self):
+        with self.faucet() as port:
+            before = len(self.rpc.calls)
+            status, home = http(port, "GET", "/")
+            self.assertEqual(status, 200)
+            self.assertIn(b"href='/availability#claim'>Check availability</a>", home)
+            self.assertEqual(len(self.rpc.calls), before)
+            recipient = base58(RECIPIENT)
+            status, invalid = http(port, "GET", f"/availability?recipient={recipient}")
+            self.assertEqual(status, 400)
+            self.assertNotIn(recipient.encode(), invalid)
+            self.assertEqual(len(self.rpc.calls), before)
+            status, result = http(port, "GET", "/availability")
+            self.assertEqual(status, 200)
+            self.assertIn(b"<strong>Claims are available</strong>", result)
+            self.assertIn(b"<strong>0.25 test SOL</strong>", result)
+            self.assertIn(b"action='/claim' method='post'", result)
+            self.assertIn(b"name='recipient' type='text' value=''", result)
+            self.assertNotIn(b"<script", result)
+            self.rpc.balance = 0
+            status, result = http(port, "GET", "/availability")
+            self.assertEqual(status, 200)
+            self.assertIn(b"<strong>Treasury needs a top-up</strong>", result)
+            self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
+        self.assertEqual(self.rpc.transfers, [])
+
+    def test_availability_counts_pending_liability_and_reports_cooldown(self):
+        self.rpc.lose_send_response = True
+        with self.faucet() as port:
+            self.rpc.balance = 1_000_000_000 + GRANT + 4_999
+            status, result = self.availability(port)
+            self.assertEqual((status, result["available"], result["status"]), (200, False, "treasury_low"))
+            self.rpc.balance += 1
+            status, pending = self.claim(port)
+            self.assertEqual((status, pending["status"]), (202, "pending"))
+            ledger = self.state / "claims.json"
+            original = ledger.read_bytes()
+            before = len(self.rpc.calls)
+            status, result = self.availability(port, RECIPIENT)
+            self.assertEqual((status, result["available"], result["status"]), (200, False, "cooldown"))
+            self.assertEqual(set(result), {"available", "status", "network", "asset", "lamports"})
+            self.assertEqual(len(self.rpc.calls), before)
+            self.rpc.balance += GRANT + 4_999
+            status, result = self.availability(port, OTHER_RECIPIENT)
+            self.assertEqual((status, result["available"], result["status"]), (200, False, "treasury_low"))
+            self.rpc.balance += 1
+            self.assertTrue(self.availability(port, OTHER_RECIPIENT)[1]["available"])
+            self.assertEqual(ledger.read_bytes(), original)
+            self.assertNotIn("getSignatureStatuses", self.rpc.calls[before:])
+            self.assertNotIn("sendTransaction", self.rpc.calls[before:])
+        self.assertEqual(self.rpc.transfers, [(base58(RECIPIENT), pending["signature"])])
+
+    def test_availability_reports_daily_capacity_independently_of_health(self):
+        with self.faucet(daily=GRANT) as port:
+            self.assertEqual(self.claim(port)[0], 202)
+            before = len(self.rpc.calls)
+            status, result = self.availability(port)
+            self.assertEqual((status, result["available"], result["status"]), (200, False, "daily_limit"))
+            self.assertEqual(self.availability(port, OTHER_RECIPIENT)[1]["status"], "daily_limit")
+            self.assertEqual(self.availability(port, RECIPIENT)[1]["status"], "cooldown")
+            self.assertEqual(http(port, "GET", "/healthz")[1]["status"], "ready")
+            self.assertEqual(len(self.rpc.calls), before)
+
+    def test_availability_bounds_rpc_fanout_without_blocking_claims(self):
+        self.rpc.hold_availability_slots = True
+        with self.faucet() as port, ThreadPoolExecutor(max_workers=2) as requests:
+            queued = [requests.submit(self.availability, port) for _ in range(2)]
+            try:
+                for _ in queued:
+                    self.assertTrue(self.rpc.slot_requests_started.acquire(timeout=5))
+                before = len(self.rpc.calls)
+                status, result = self.availability(port)
+                self.assertEqual((status, result["available"], result["status"]), (503, False, "busy"))
+                self.assertEqual(len(self.rpc.calls), before)
+                self.assertEqual(self.claim(port)[0], 202)
+            finally:
+                self.rpc.release_slot_responses.set()
+            for pending in queued:
+                status, result = pending.result(timeout=10)
+                self.assertEqual((status, result["available"]), (200, True))
+            self.assertTrue(self.availability(port)[1]["available"])
+        self.assertEqual(len(self.rpc.transfers), 1)
+
+    def test_availability_fails_closed_on_stale_or_invalid_rpc(self):
+        with self.faucet() as port:
+            self.assertTrue(self.availability(port)[1]["available"])
+            expected = (503, {"available": False, "status": "unavailable", "network": "devnet",
+                              "asset": "sol", "lamports": GRANT})
+            self.rpc.balance_slot = self.rpc.finalized_slot - 1
+            self.assertEqual(self.availability(port), expected)
+            self.rpc.balance_slot = self.rpc.finalized_slot
+            self.rpc.balance = None
+            self.assertEqual(self.availability(port), expected)
+            self.rpc.balance = 5_000_000_000
+            self.rpc.genesis = MAINNET
+            self.assertEqual(self.availability(port), expected)
+            self.assertEqual(http(port, "GET", "/healthz")[0], 200)
+        self.assertEqual(self.rpc.transfers, [])
+
+    def test_token_availability_counts_ata_rent_and_exact_grant(self):
+        mint = self.register_mint()
+        self.rpc.balance = 1_000_000_000 + TOKEN_RENT + 4_999
+        with self.faucet(mint=mint) as port:
+            status, result = self.availability(port)
+            self.assertEqual((status, result["available"], result["status"]), (200, False, "treasury_low"))
+            self.assertEqual((result["asset"], result["mint"], result["decimals"], result["amountBaseUnits"]),
+                             ("spl-token", mint, TOKEN_DECIMALS, str(TOKEN_GRANT)))
+            self.rpc.balance += 1
+            self.assertTrue(self.availability(port, RECIPIENT)[1]["available"])
+            self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
+        self.assertEqual(self.rpc.transfers, [])
+        self.assertIn("getMinimumBalanceForRentExemption", self.rpc.calls)
+
+    def test_token_availability_revalidates_finalized_mint_authority_and_supply(self):
+        mint = self.register_mint()
+        self.rpc.mint_supply = (1 << 64) - 1 - TOKEN_GRANT
+        with self.faucet(mint=mint) as port:
+            self.assertTrue(self.availability(port)[1]["available"])
+            self.assertEqual(self.rpc.mint_options[-1], {
+                "encoding": "base64", "commitment": "finalized", "minContextSlot": self.rpc.finalized_slot})
+            for field, value in (("mint_slot", self.rpc.finalized_slot - 1), ("mint_exists", False),
+                                 ("mint_authority", OTHER_RECIPIENT), ("freeze_authority", OTHER_RECIPIENT),
+                                 ("mint_decimals", TOKEN_DECIMALS + 1), ("mint_supply", self.rpc.mint_supply + 1)):
+                with self.subTest(field=field):
+                    original = getattr(self.rpc, field)
+                    try:
+                        setattr(self.rpc, field, value)
+                        status, result = self.availability(port)
+                        self.assertEqual((status, result["available"], result["status"]), (503, False, "unavailable"))
+                    finally:
+                        setattr(self.rpc, field, original)
+            self.assertTrue(self.availability(port)[1]["available"])
+            self.assertEqual(json.loads((self.state / "claims.json").read_text())["claims"], [])
+        self.assertEqual(self.rpc.transfers, [])
 
     def test_lean_client_claim_and_finalized_status(self):
         recipient = base58(RECIPIENT)

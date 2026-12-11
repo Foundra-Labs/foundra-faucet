@@ -3,6 +3,7 @@ import FoundraFaucet.Http
 import FoundraFaucet.Solana
 import FoundraFaucet.Store
 import Std.Sync.Mutex
+import Std.Sync.Semaphore
 
 namespace FoundraFaucet
 
@@ -58,6 +59,33 @@ private def assetFields : Option Solana.Mint → List (String × Json)
   | none => [("asset", toJson "sol")]
   | some mint => [("asset", toJson "spl-token"), ("mint", toJson mint.address), ("decimals", toJson mint.decimals)]
 
+private def availabilityNotice (state : String) : Web.Notice :=
+  match state with
+  | "available" => {
+      title := "Claims are available"
+      kind := "success"
+      detail := "Enter a wallet address to request the current devnet grant." }
+  | "daily_limit" => {
+      title := "Daily faucet limit reached"
+      kind := "error"
+      detail := "Try again as earlier claims leave the 24-hour window." }
+  | "treasury_low" => {
+      title := "Treasury needs a top-up"
+      kind := "error"
+      detail := "The faucet has reached its devnet reserve." }
+  | "busy" => { title := "Availability check is busy", kind := "pending", detail := "Try the check again shortly." }
+  | "inactive" => unconfigured.notice
+  | _ => unavailable.notice
+
+private def availabilityReply (limits : Limits) (mint : Option Solana.Mint) (state : String)
+    (code : Nat) : Http.Reply :=
+  let grant := if mint.isSome then ("amountBaseUnits", toJson (toString limits.grant))
+    else ("lamports", toJson limits.grant)
+  { code
+    json := Json.mkObj ([("status", toJson state), ("available", toJson (state == "available")),
+      ("network", toJson "devnet"), grant] ++ assetFields mint)
+    notice := availabilityNotice state }
+
 private def health (wallet : Option String) (mint : Option Solana.Mint) : Http.Reply :=
   let state := if wallet.isSome then "ready" else "inactive"
   { code := if wallet.isSome then 200 else 503
@@ -100,6 +128,7 @@ private structure Service where
   limits : Limits
   state : FilePath
   gate : Std.Mutex Unit
+  availabilityGate : Std.Semaphore
 
 private def send (service : Service) (claim : Claim) : IO Http.Reply := do
   try
@@ -139,9 +168,11 @@ private def issue (service : Service) (recipient : String) (ledger : Store.Ledge
   Store.save service.state { ledger with claims := claim :: retainedClaims now ledger.claims }
   send service claim
 
+private def validRecipient (wallet recipient : String) : Bool :=
+  Solana.validAddress recipient && recipient != wallet && recipient != "11111111111111111111111111111111"
+
 private def claimFor (service : Service) (recipient : String) : IO Http.Reply := do
-  unless Solana.validAddress recipient && recipient != service.wallet.address &&
-      recipient != "11111111111111111111111111111111" do
+  unless validRecipient service.wallet.address recipient do
     return problem 400 "invalid_recipient" "Check wallet address" "Enter a valid Solana recipient address."
   let result ← service.gate.tryAtomically do
     let ledger ← Store.read service.state service.wallet.address (service.mint.map (·.address))
@@ -155,6 +186,38 @@ private def claimFor (service : Service) (recipient : String) : IO Http.Reply :=
       replay service now claim
     | .issue => issue service recipient ledger active
   return result.getD unavailable
+
+private def availabilityDenial (limits : Limits) (active : List Claim) (recipient : Option String) : Option String :=
+  match admission limits active recipient with
+  | .issue => none
+  | .replay _ => some "cooldown"
+  | .exhausted => some "daily_limit"
+
+private def checkAvailability (service : Service) (recipient : Option String) : IO Http.Reply := do
+  let respond := availabilityReply service.limits service.mint
+  let wallet := service.wallet.address
+  unless recipient.all (validRecipient wallet) do return respond "invalid_recipient" 400
+  let readActive := do
+    let ledger ← Store.read service.state wallet (service.mint.map (·.address))
+    return activeClaims (← Store.nowSeconds) ledger.claims
+  try
+    if let some reason := availabilityDenial service.limits (← readActive) recipient then
+      return respond reason 200
+    unless ← service.availabilityGate.tryAcquire do return respond "busy" 503
+    try
+      let fee ← Solana.quoteGrantFee service.client wallet service.mint service.limits.grant
+      let balance ← Solana.availabilityBalance service.client wallet service.mint service.limits.grant
+      -- Refresh the atomically replaced ledger after RPC so a claim saved while quoting counts.
+      let active ← readActive
+      if let some reason := availabilityDenial service.limits active recipient then
+        return respond reason 200
+      let lamports := if service.mint.isSome then 0 else service.limits.grant
+      let state := if balance ≥ requiredBalance service.limits lamports fee active then "available" else "treasury_low"
+      return respond state 200
+    finally
+      service.availabilityGate.release
+  catch _ =>
+    return respond "unavailable" 503
 
 private def checkClaim (service : Service) (signature : String) : IO Http.Reply := do
   unless Solana.validSignature signature do
@@ -185,6 +248,7 @@ private def start : IO Unit := do
       amount := formatAmount limits.grant 9
       faucet := none
       claim := fun _ => pure unconfigured
+      availability := some (fun _ => pure (availabilityReply limits none "inactive" 503))
       status := fun _ => pure unconfigured
       health := pure (health none none) } host (UInt16.ofNat port)
   | some path =>
@@ -196,12 +260,14 @@ private def start : IO Unit := do
     let limits ← loadLimits mint
     let amount := formatAmount limits.grant ((mint.map (·.decimals)).getD 9)
     Store.withLedger dir wallet.address mintAddress do
-      let service : Service := { wallet, client, mint, limits, state := dir, gate := ← Std.Mutex.new () }
+      let availabilityGate ← Std.Semaphore.new 2
+      let service : Service := { wallet, client, mint, limits, state := dir, availabilityGate, gate := ← Std.Mutex.new () }
       Http.serve {
         amount
         faucet := some wallet.address
         token := mint.map (fun mint => { address := mint.address, decimals := mint.decimals })
         claim := claimFor service
+        availability := some (checkAvailability service)
         status := checkClaim service
         health := pure (health (some wallet.address) mint) } host (UInt16.ofNat port)
 

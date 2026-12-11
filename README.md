@@ -125,6 +125,23 @@ The balance check includes the new SOL grant or maximum token account rent, the 
 
 ## API
 
+### Claim availability
+
+Select **Check availability** next to the grant on the faucet page to see its current availability before you enter a wallet address.
+
+`GET /api/availability` reports the configured grant and whether the faucet can currently issue a new one. Supply `recipient` only to check that wallet’s rolling cooldown. Its address is used locally for that check. The response contains the devnet asset and exact grant amount in `lamports` for SOL or `amountBaseUnits` for SPL tokens, with `mint` and `decimals` for SPL tokens.
+
+```sh
+curl -sS "$FAUCET_URL/api/availability"
+curl -sS --get "$FAUCET_URL/api/availability" --data-urlencode "recipient=$RECIPIENT"
+```
+
+HTTP 200 reports `available`, `cooldown`, `daily_limit`, or `treasury_low` in `status`. The `available` boolean is true only when the rolling policy, account rent and fee quote, reserve, and active claim liabilities allow a new grant. HTTP 400 indicates an invalid query or recipient. HTTP 503 reports `inactive` for an unconfigured treasury, `unavailable` when a ledger or live RPC check fails, or `busy` when both availability RPC slots are in use. Each check that reaches the treasury reads the finalized balance and rejects responses behind the RPC’s reported finalized slot. SPL checks also verify the current mint authority, decimals and supply capacity at finalized commitment. Responses use `Cache-Control: no-store`.
+
+Availability is a point-in-time read. A later `POST /api/claims` applies the policy again against current state. To recover a claim during `cooldown`, submit the original recipient through the claim endpoint or check its receipt by signature.
+
+### Claims and status
+
 `POST /api/claims` accepts `application/json` with a `recipient` string and a `Content-Length` header. `GET /api/status?signature=…` checks the claim record and finalized Solana status. `GET /healthz` reports whether the service started with a verified devnet treasury.
 
 ```sh

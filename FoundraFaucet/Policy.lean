@@ -41,8 +41,8 @@ def claimedAmount (claims : List Claim) : Nat :=
 def requiredBalance (limits : Limits) (claimLamports fee : Nat) (claims : List Claim) : Nat :=
   limits.reserve + claimLamports + fee + (claims.map (fun claim => claim.lamports + claim.fee)).sum
 
-def admit (limits : Limits) (active : List Claim) (recipient : String) : Admission :=
-  match active.find? (·.recipient == recipient) with
+def admission (limits : Limits) (active : List Claim) (recipient : Option String) : Admission :=
+  match recipient.bind (fun address => active.find? (·.recipient == address)) with
   | some claim => .replay claim
   | none =>
     if claimedAmount active + limits.grant ≤ limits.dailyAmount ∧ active.length < limits.dailyClaims then
@@ -50,10 +50,13 @@ def admit (limits : Limits) (active : List Claim) (recipient : String) : Admissi
     else
       .exhausted
 
+def admit (limits : Limits) (active : List Claim) (recipient : String) : Admission :=
+  admission limits active (some recipient)
+
 theorem issue_within_daily_limits (limits : Limits) (active : List Claim) (recipient : String)
     (issued : admit limits active recipient = .issue) :
     claimedAmount active + limits.grant ≤ limits.dailyAmount ∧ active.length < limits.dailyClaims := by
-  unfold admit at issued
+  unfold admit admission at issued
   split at issued
   · contradiction
   · split at issued
@@ -63,6 +66,6 @@ theorem issue_within_daily_limits (limits : Limits) (active : List Claim) (recip
 theorem repeat_cannot_issue (limits : Limits) (active : List Claim) (recipient : String) (claim : Claim)
     (existing : active.find? (·.recipient == recipient) = some claim) :
     admit limits active recipient = .replay claim := by
-  simp [admit, existing]
+  simp [admit, admission, existing]
 
 end FoundraFaucet
